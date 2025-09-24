@@ -28,7 +28,17 @@ class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
     _attr_precision = PRECISION_WHOLE
     _attr_target_temperature_step = 0.5
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.FAN_MODE
+    _attr_supported_features = (
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.FAN_MODE
+        | ClimateEntityFeature.PRESET_MODE
+    )
+    _attr_preset_modes = [
+        "Приточная вентиляция",
+        "Рекуперация",
+        "Смешанный",
+        "Приточный клапан",
+    ]
     _attr_icon = 'mdi:air-purifier'
     _attr_fan_mode: int
 
@@ -62,6 +72,29 @@ class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
         self._last_mode = None
         self._update_state()
 
+    def _device_to_temp(self, value: int | None) -> float | None:
+        """Конвертировать температуру из девайсного формата (десятые градуса) в °C.
+        -1000 означает режим без нагрева (нет целевой температуры)."""
+        if value is None or value <= 0:
+            return None
+        return value / 10.0
+
+    def _temp_to_device(self, temperature_c: float) -> int:
+        """Конвертировать температуру из °C в формат устройства (десятые градуса),
+        с шагом 0.5°C и границами 10..30°C."""
+        # Границы
+        clamped = min(max(temperature_c, 10.0), 30.0)
+        # до десятых
+        deci = int(round(clamped * 10))
+        # привести к кратности 5 (шаг 0.5°C)
+        deci = (deci // 5) * 5
+        # финальная проверка
+        if deci < 100:
+            deci = 100
+        if deci > 300:
+            deci = 300
+        return deci
+
     async def async_set_hvac_mode(self, hvac_mode: HVACMode):
         """Set hvac mode."""
         _LOGGER.info("Need to set mode to %s, current mode is %s", hvac_mode, self.hvac_mode)
@@ -79,7 +112,9 @@ class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
             if self.hvac_mode == HVACMode.OFF:
                 await self.device.set_power(True)
 
-            await self.device.set_heat_temp(saved_target_temp)
+            # если не задана, выберем 20.0°C по умолчанию
+            target = saved_target_temp if saved_target_temp is not None else 20.0
+            await self.device.set_heat_temp(self._temp_to_device(target))
         elif hvac_mode == HVACMode.FAN_ONLY:
             if self.hvac_mode == HVACMode.OFF:
                 await self.device.set_power(True)
@@ -98,7 +133,35 @@ class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is None:
             return
-        await self.device.set_heat_temp(temperature)
+        await self.device.set_heat_temp(self._temp_to_device(float(temperature)))
+
+    @property
+    def preset_mode(self) -> str | None:
+        settings = self.device.model.settings
+        if not getattr(settings, "u_pwr_on", False):
+            return "Приточный клапан"
+        damp = getattr(settings, "u_damp_pos", 0)
+        if damp == 0:
+            return "Приточная вентиляция"
+        if damp == 1:
+            return "Смешанный"
+        if damp == 2:
+            return "Рекуперация"
+        return None
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        if preset_mode == "Приточная вентиляция":
+            await self.device.enable_supply_mode()
+        elif preset_mode == "Рекуперация":
+            await self.device.enable_recuperation()
+        elif preset_mode == "Смешанный":
+            await self.device.enable_recuperation()  # заменить, если появится отдельный mixed
+        elif preset_mode == "Приточный клапан":
+            await self.device.enable_passive_ventilation()
+        else:
+            _LOGGER.warning("Unknown preset_mode: %s", preset_mode)
+            return
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self):
         if self.hvac_mode != HVACMode.OFF:
@@ -127,7 +190,7 @@ class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
 
     def _update_state(self):
         self._attr_fan_mode = str(self.device.model.settings.u_fan_speed+1)
-        self._attr_target_temperature = self.device.model.settings.u_temp_room
         self._attr_hvac_mode = HVACMode.OFF if not self.device.model.settings.u_pwr_on else \
             HVACMode.HEAT if self.device.model.settings.u_temp_room > 0 else HVACMode.FAN_ONLY
+        self._attr_target_temperature = self._device_to_temp(self.device.model.settings.u_temp_room)
 

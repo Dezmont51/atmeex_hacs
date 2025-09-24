@@ -11,4 +11,5 @@ PLATFORMS = [
     "fan",
     "button",
     "select",
+    "number",
 ]
