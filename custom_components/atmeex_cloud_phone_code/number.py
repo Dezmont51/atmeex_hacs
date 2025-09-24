@@ -4,6 +4,7 @@ from homeassistant.components.number import NumberEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.const import UnitOfTemperature
 
 from .vendor.atmeexpy.atmeexpy.device import Device
 from . import AtmeexDataCoordinator
@@ -27,6 +28,7 @@ class AtmeexTargetTempNumber(CoordinatorEntity, NumberEntity):
     _attr_native_max_value = 30.0
     _attr_native_step = 0.5
     _attr_icon = "mdi:thermometer"
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
     def __init__(self, device: Device, coordinator: AtmeexDataCoordinator):
         CoordinatorEntity.__init__(self, coordinator=coordinator)
@@ -53,6 +55,11 @@ class AtmeexTargetTempNumber(CoordinatorEntity, NumberEntity):
         }
 
         self._update_state()
+
+    @property
+    def unit_of_measurement(self) -> str | None:
+        # Добавляем явный атрибут unit_of_measurement для совместимости
+        return UnitOfTemperature.CELSIUS
 
     @property
     def native_value(self) -> float | None:
