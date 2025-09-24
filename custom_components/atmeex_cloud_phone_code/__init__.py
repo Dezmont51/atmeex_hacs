@@ -7,6 +7,8 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr
 
 from .vendor.atmeexpy.atmeexpy.client import AtmeexClient
 
@@ -37,6 +39,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     coordinator = AtmeexDataCoordinator(hass, api, entry)
     hass.data[DOMAIN][entry.entry_id] = coordinator
     await coordinator.async_refresh()
+
+    # # Очистка устаревших сущностей из реестра (оставляем только climate)
+    # try:
+    #     ent_reg = er.async_get(hass)
+    #     ent_entries = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
+    #     removed_device_ids = set()
+    #     for ent in ent_entries:
+    #         # Сохраняем только наши новые climate-сущности (по unique_id префиксу)
+    #         if ent.domain != "climate" or not (ent.unique_id or "").startswith(f"{DOMAIN}_climate_"):
+    #             _LOGGER.debug("Removing stale entity from registry: %s (domain=%s)", ent.entity_id, ent.domain)
+    #             if ent.device_id:
+    #                 removed_device_ids.add(ent.device_id)
+    #             ent_reg.async_remove(ent.entity_id)
+
+    #     # Удаляем пустые устройства без сущностей
+    #     try:
+    #         dev_reg = dr.async_get(hass)
+    #         for device_id in list(removed_device_ids):
+    #             # Проверим, остались ли у устройства сущности
+    #             still_has_entities = any(e.device_id == device_id for e in er.async_entries_for_device(ent_reg, device_id))
+    #             if not still_has_entities:
+    #                 _LOGGER.debug("Removing orphan device from registry: %s", device_id)
+    #                 dev_reg.async_remove_device(device_id)
+    #     except Exception as dev_exc:
+    #         _LOGGER.debug("Device registry cleanup skipped: %s", dev_exc)
+    # except Exception as exc:
+    #     _LOGGER.debug("Failed to cleanup registries: %s", exc)
 
     # Forward entry to platforms (modern API)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

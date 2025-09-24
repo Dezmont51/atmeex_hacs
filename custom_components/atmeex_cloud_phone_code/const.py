@@ -8,8 +8,4 @@ CONF_PHONE = "phone"
 CONF_CODE = "code"
 PLATFORMS = [
     "climate",
-    "fan",
-    "button",
-    "select",
-    "number",
 ]
