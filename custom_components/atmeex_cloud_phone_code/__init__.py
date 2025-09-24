@@ -18,7 +18,29 @@ from .const import CONF_AUTH_TYPE, AUTH_TYPE_BASIC, AUTH_TYPE_SMS, CONF_PHONE, C
 _LOGGER = logging.getLogger(__name__)
 
 async def async_setup(hass: HomeAssistant, config: dict):
-    hass.data[DOMAIN] = {}
+    hass.data.setdefault(DOMAIN, {})
+
+    # Регистрация сервисa перезагрузки интеграции: atmeex_cloud_phone_code.reload
+    SERVICE_FLAG = "_service_registered"
+    if not hass.data[DOMAIN].get(SERVICE_FLAG):
+        async def _async_service_reload(call):
+            entry_id = call.data.get("entry_id")
+            # Если entry_id не указан и у домена один entry — перезагрузим его
+            if not entry_id:
+                if hass.data.get(DOMAIN):
+                    ids = [eid for eid in hass.data[DOMAIN].keys() if isinstance(eid, str)]
+                    entry_id = ids[0] if ids else None
+            if entry_id:
+                await hass.services.async_call(
+                    "homeassistant",
+                    "reload_config_entry",
+                    {"entry_id": entry_id},
+                    blocking=True,
+                )
+
+        hass.services.async_register(DOMAIN, "reload", _async_service_reload)
+        hass.data[DOMAIN][SERVICE_FLAG] = True
+
     return True
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
@@ -71,6 +93,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Выгрузить конфиг-энтри (нужно для корректного reload)."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return unload_ok
+
 class AtmeexDataCoordinator(DataUpdateCoordinator):
 
     def __init__(self, hass: HomeAssistant, api: AtmeexClient, entry: ConfigEntry):
@@ -85,6 +114,8 @@ class AtmeexDataCoordinator(DataUpdateCoordinator):
         self.api = api
         self.devices = []
         self.entry: ConfigEntry = entry
+        # Храним последнее ненулевое значение заслонки (u_damp_pos in {1,2}) по устройствам
+        self.last_nonzero_damp: dict[str, int] = dict(entry.options.get("last_nonzero_damp", {}))
 
     async def _async_update_data(self):
         self.devices = await self.api.get_devices()
@@ -99,3 +130,19 @@ class AtmeexDataCoordinator(DataUpdateCoordinator):
             data[CONF_ACCESS_TOKEN] = new_access
             data[CONF_REFRESH_TOKEN] = new_refresh
             self.hass.config_entries.async_update_entry(self.entry, data=data)
+
+        # Обновим сохранённые последние ненулевые значения заслонки
+        changed = False
+        for device in self.devices:
+            try:
+                damp = (lambda v: 2 if v is None else int(v))(getattr(device.model.settings, "u_damp_pos", None))
+                if damp != 2:
+                    key = str(getattr(device.model, "id", "unknown"))
+                    if self.last_nonzero_damp.get(key) != damp:
+                        self.last_nonzero_damp[key] = damp
+                        changed = True
+            except Exception:
+                continue
+        if changed:
+            new_options = {**self.entry.options, "last_nonzero_damp": self.last_nonzero_damp}
+            self.hass.config_entries.async_update_entry(self.entry, options=new_options)

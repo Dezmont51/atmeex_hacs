@@ -4,6 +4,8 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity import EntityCategory
 
 from . import AtmeexDataCoordinator
 from .const import DOMAIN
@@ -12,78 +14,23 @@ from .vendor.atmeexpy.atmeexpy.device import Device
 _LOGGER = logging.getLogger(__name__)
 
 
-BUTTON_TYPES = (
-    ("power_toggle", "toggle_power", "mdi:power"),
-    ("vent_passive", "ventilation_passive", "mdi:weather-windy"),
-    ("recuperation", "recuperation", "mdi:sync"),
-    ("supply_valve", "supply_mode", "mdi:valve"),
-)
+SWITCH_TYPES: tuple = ()  # кнопки режимов перенесены в switch-платформу
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
     coordinator: AtmeexDataCoordinator = hass.data[DOMAIN][config_entry.entry_id]
     entities: list[ButtonEntity] = []
 
-    for device in coordinator.devices:
-        for key, action, icon in BUTTON_TYPES:
-            entities.append(AtmeexButtonEntity(device, coordinator, key, action, icon))
+    # Кнопка перезагрузки интеграции (одна на конфиг-энтри)
+    entities.append(AtmeexReloadButton(coordinator))
+
+    # Больше не создаём режимные кнопки: теперь это тумблеры (switch)
 
     async_add_entities(entities)
 
 
-class AtmeexButtonEntity(CoordinatorEntity, ButtonEntity):
-    def __init__(self, device: Device, coordinator: AtmeexDataCoordinator, key: str, action: str, icon: str):
-        CoordinatorEntity.__init__(self, coordinator=coordinator)
-        self.coordinator = coordinator
-        self.device = device
-        self._key = key
-        self._action = action
-        self._attr_icon = icon
-
-        device_mac = getattr(self.device.model, "mac", None)
-        device_id = str(getattr(self.device.model, "id", "unknown"))
-        unique_base = (device_mac or device_id)
-        self._attr_unique_id = f"{unique_base}_button_{key}"
-
-        manufacturer = "Atmeex"
-        model_name = getattr(self.device.model, "model", None)
-        sw_ver = getattr(self.device.model, "fw_ver", None)
-        device_name = getattr(self.device.model, "name", None)
-        identifier_value = device_mac or f"id-{device_id}"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, identifier_value)},
-            "manufacturer": manufacturer,
-            "model": model_name,
-            "name": device_name,
-            "sw_version": sw_ver,
-        }
-
-        names = {
-            "power_toggle": "Вкл/Выкл",
-            "vent_passive": "Проветривание",
-            "recuperation": "Рекуперация",
-            "supply_valve": "Приточный клапан",
-        }
-        self._attr_name = f"{device_name} {names.get(key, key)}"
-
-    async def async_press(self) -> None:
-        try:
-            if self._action == "toggle_power":
-                await self.device.set_power(not self.device.model.settings.u_pwr_on)
-            elif self._action == "ventilation_passive":
-                await self.device.enable_passive_ventilation()
-            elif self._action == "recuperation":
-                await self.device.enable_recuperation()
-            elif self._action == "supply_mode":
-                # Приточный режим: питание вкл, заслонка открыта
-                await self.device.enable_supply_mode()
-            else:
-                _LOGGER.error("Unknown button action: %s", self._action)
-                return
-
-            await self.coordinator.async_request_refresh()
-        except Exception:
-            _LOGGER.exception("Failed to execute button action %s", self._action)
+class AtmeexModeSwitch:  # заглушка для совместимости удалена
+    pass
 
     def _handle_coordinator_update(self) -> None:
         device_id = self.device.model.id
@@ -92,4 +39,49 @@ class AtmeexButtonEntity(CoordinatorEntity, ButtonEntity):
             self.device = same_devices[0]
         self.async_write_ha_state()
 
+
+class AtmeexReloadButton(CoordinatorEntity, ButtonEntity):
+    """Кнопка перезагрузки интеграции: чистит сущности и перезагружает конфиг-энтри."""
+
+    def __init__(self, coordinator: AtmeexDataCoordinator):
+        CoordinatorEntity.__init__(self, coordinator=coordinator)
+        self.coordinator = coordinator
+        self._attr_name = "Перезагрузить интеграцию"
+        self._attr_icon = "mdi:reload"
+        self._attr_unique_id = f"{DOMAIN}_{self.coordinator.entry.entry_id}_reload"
+        self._attr_entity_category = EntityCategory.CONFIG
+
+        # Привяжем кнопку к первому устройству интеграции, чтобы она была видна в карточке устройства
+        try:
+            if self.coordinator.devices:
+                d = self.coordinator.devices[0]
+                device_mac = getattr(d.model, "mac", None)
+                device_id = str(getattr(d.model, "id", "unknown"))
+                identifier_value = device_mac or f"id-{device_id}"
+                manufacturer = "Atmeex"
+                model_name = getattr(d.model, "model", None)
+                sw_ver = getattr(d.model, "fw_ver", None)
+                device_name = getattr(d.model, "name", None)
+                self._attr_device_info = {
+                    "identifiers": {(DOMAIN, identifier_value)},
+                    "manufacturer": manufacturer,
+                    "model": model_name,
+                    "name": device_name,
+                    "sw_version": sw_ver,
+                }
+        except Exception:
+            pass
+
+    async def async_press(self) -> None:
+        # Удаляем все сущности этой интеграции для текущего config_entry
+        try:
+            ent_reg = er.async_get(self.coordinator.hass)
+            ent_entries = er.async_entries_for_config_entry(ent_reg, self.coordinator.entry.entry_id)
+            for ent in ent_entries:
+                ent_reg.async_remove(ent.entity_id)
+        except Exception:
+            _LOGGER.exception("Reload button: failed to cleanup entity registry before reload")
+
+        # Перезагружаем конфиг-энтри (создаст актуальные сущности)
+        await self.coordinator.hass.config_entries.async_reload(self.coordinator.entry.entry_id)
 

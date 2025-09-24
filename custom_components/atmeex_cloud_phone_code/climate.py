@@ -42,6 +42,24 @@ class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
         # Стабильный уникальный идентификатор для корректной привязки в реестре сущностей
         self._attr_unique_id = f"{DOMAIN}_climate_{self.device.model.id}"
 
+        # Привяжем климат к тому же устройству, что и остальные сущности
+        device_mac = getattr(self.device.model, "mac", None)
+        device_id = str(getattr(self.device.model, "id", "unknown"))
+        identifier_value = device_mac or f"id-{device_id}"
+        manufacturer = "Atmeex"
+        model_name = getattr(self.device.model, "model", None)
+        sw_ver = getattr(self.device.model, "fw_ver", None)
+        device_name = getattr(self.device.model, "name", None)
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, identifier_value)},
+            "manufacturer": manufacturer,
+            "model": model_name,
+            "name": device_name,
+            "sw_version": sw_ver,
+        }
+        if device_name:
+            self._attr_name = device_name
+
         self._last_mode = None
         self._update_state()
 

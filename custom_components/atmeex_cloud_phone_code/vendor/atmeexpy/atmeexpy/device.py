@@ -64,3 +64,7 @@ class Device:
     async def enable_supply_mode(self):
         # Приточный режим: питание вкл, заслонка открыта
         await self._set_params(DeviceSettingsSetModel(u_pwr_on=True, u_damp_pos=0))
+
+    async def enable_recirculation(self):
+        # Рециркуляция: питание вкл, заслонка закрыта
+        await self._set_params(DeviceSettingsSetModel(u_pwr_on=True, u_damp_pos=2))
