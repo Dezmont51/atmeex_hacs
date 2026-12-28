@@ -63,6 +63,10 @@ class AtmeexBreezerCard extends HTMLElement {
     }
   }
 
+  static getStubConfig() {
+    return { title: "Бризер" };
+  }
+
   getCardSize() {
     return 8;
   }

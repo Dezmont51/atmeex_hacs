@@ -1,8 +1,12 @@
 import asyncio
 from datetime import timedelta
+import json
 import logging
+from pathlib import Path
 
 import httpx
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -18,6 +22,20 @@ from .const import CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN, DOMAIN, PLATFORMS
 from .const import CONF_AUTH_TYPE, AUTH_TYPE_BASIC, AUTH_TYPE_SMS, CONF_PHONE, CONF_CODE
 
 _LOGGER = logging.getLogger(__name__)
+
+FRONTEND_STATIC_URL = f"/{DOMAIN}/atmeex-breezer-card.js"
+FRONTEND_FILE = Path(__file__).parent / "frontend" / "atmeex-breezer-card.js"
+FRONTEND_FLAG = "_frontend_registered"
+
+
+def _read_manifest_version() -> str:
+    """Read integration version from manifest.json (run in executor)."""
+    manifest_path = Path(__file__).parent / "manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return str(data.get("version") or "0")
+    except Exception:
+        return "0"
 
 
 def device_info_for(device) -> dict:
@@ -42,12 +60,28 @@ def device_info_for(device) -> dict:
 async def async_setup(hass: HomeAssistant, config: dict):
     hass.data.setdefault(DOMAIN, {})
 
+    if not hass.data[DOMAIN].get(FRONTEND_FLAG):
+        if await hass.async_add_executor_job(FRONTEND_FILE.is_file):
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(FRONTEND_STATIC_URL, str(FRONTEND_FILE), cache_headers=True)]
+            )
+            version = await hass.async_add_executor_job(_read_manifest_version)
+            add_extra_js_url(hass, f"{FRONTEND_STATIC_URL}?v={version}")
+            hass.data[DOMAIN][FRONTEND_FLAG] = True
+            _LOGGER.debug("Registered frontend card at %s?v=%s", FRONTEND_STATIC_URL, version)
+        else:
+            _LOGGER.warning("Frontend card file not found: %s", FRONTEND_FILE)
+
     SERVICE_FLAG = "_service_registered"
     if not hass.data[DOMAIN].get(SERVICE_FLAG):
         async def _async_service_reload(call):
             entry_id = call.data.get("entry_id")
             if not entry_id and hass.data.get(DOMAIN):
-                ids = [eid for eid in hass.data[DOMAIN].keys() if isinstance(eid, str)]
+                ids = [
+                    eid
+                    for eid in hass.data[DOMAIN].keys()
+                    if isinstance(eid, str) and not eid.startswith("_")
+                ]
                 entry_id = ids[0] if ids else None
             if entry_id:
                 await hass.services.async_call(
