@@ -2,6 +2,7 @@ import httpx
 import asyncio
 import ssl
 import logging
+import time
 
 from .auth import AtmeexAuth
 from .const import COMMON_HEADERS, ATMEEX_API_BASE_URL
@@ -148,16 +149,58 @@ class AtmeexClient:
         if self.http_client is None:
             await self._ensure_http_client()
 
+        _t0 = time.monotonic()
+        # Логируем каким типом авторизации сконфигурирован клиент
+        auth_kind = (
+            "refresh_token" if getattr(self.auth, "_refresh_token", "")
+            else ("phone_code" if getattr(self.auth, "phone", "") and getattr(self.auth, "phone_code", "")
+                  else ("email" if getattr(self.auth, "email", "") else "unknown"))
+        )
+        self._logger.debug("API GET /devices (auth_kind=%s)", auth_kind)
         resp = await self.http_client.get("/devices")
+        self._logger.debug("API /devices status=%s took %.2fs", resp.status_code, time.monotonic() - _t0)
+        if resp.status_code != 200:
+            self._logger.warning(
+                "Atmeex API GET /devices returned HTTP %s: %r",
+                resp.status_code,
+                resp.text[:500],
+            )
+            resp.raise_for_status()
         devices_list = resp.json()
-        try:
-            devices = [
-                Device(self.http_client, device_dict)
-                for device_dict in devices_list
-            ]
-        except Exception:
-            print(devices_list)
+        if isinstance(devices_list, dict):
+            self._logger.warning(
+                "Atmeex API GET /devices returned dict with keys=%s",
+                list(devices_list.keys()),
+            )
+            for wrapper_key in ("devices", "data", "items"):
+                if isinstance(devices_list.get(wrapper_key), list):
+                    devices_list = devices_list[wrapper_key]
+                    break
+        if not isinstance(devices_list, list):
+            self._logger.warning(
+                "Atmeex API GET /devices returned unexpected payload type=%s sample=%r",
+                type(devices_list).__name__,
+                resp.text[:500],
+            )
             return []
+        if len(devices_list) == 0:
+            self._logger.warning(
+                "Atmeex API GET /devices returned empty list (status=%s, body=%r)",
+                resp.status_code,
+                resp.text[:500],
+            )
+            return []
+        devices = []
+        for device_dict in devices_list:
+            try:
+                devices.append(Device(self.http_client, device_dict))
+            except Exception as exc:
+                self._logger.exception(
+                    "Failed to parse Atmeex device: %s | raw_keys=%s | sample=%s",
+                    exc,
+                    list(device_dict.keys()) if isinstance(device_dict, dict) else type(device_dict).__name__,
+                    device_dict,
+                )
         return devices
 
     def set_temp(self, device_id, temp):

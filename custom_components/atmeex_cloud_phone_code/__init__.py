@@ -1,14 +1,16 @@
+import asyncio
 from datetime import timedelta
 import logging
 
+import httpx
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
+    UpdateFailed,
 )
-from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import device_registry as dr
 
 from .vendor.atmeexpy.atmeexpy.client import AtmeexClient
 
@@ -17,19 +19,36 @@ from .const import CONF_AUTH_TYPE, AUTH_TYPE_BASIC, AUTH_TYPE_SMS, CONF_PHONE, C
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def device_info_for(device) -> dict:
+    """Build shared HA device_info dict with firmware_version fallback."""
+    model = device.model
+    cond = getattr(model, "condition", None)
+    device_mac = getattr(model, "mac", None)
+    device_id = str(getattr(model, "id", "unknown"))
+    identifier_value = device_mac or f"id-{device_id}"
+    sw_ver = getattr(model, "fw_ver", None) or (
+        getattr(cond, "firmware_version", None) if cond is not None else None
+    )
+    return {
+        "identifiers": {(DOMAIN, identifier_value)},
+        "manufacturer": "Atmeex",
+        "model": getattr(model, "model", None),
+        "name": getattr(model, "name", None) or "Бризер",
+        "sw_version": sw_ver,
+    }
+
+
 async def async_setup(hass: HomeAssistant, config: dict):
     hass.data.setdefault(DOMAIN, {})
 
-    # Регистрация сервисa перезагрузки интеграции: atmeex_cloud_phone_code.reload
     SERVICE_FLAG = "_service_registered"
     if not hass.data[DOMAIN].get(SERVICE_FLAG):
         async def _async_service_reload(call):
             entry_id = call.data.get("entry_id")
-            # Если entry_id не указан и у домена один entry — перезагрузим его
-            if not entry_id:
-                if hass.data.get(DOMAIN):
-                    ids = [eid for eid in hass.data[DOMAIN].keys() if isinstance(eid, str)]
-                    entry_id = ids[0] if ids else None
+            if not entry_id and hass.data.get(DOMAIN):
+                ids = [eid for eid in hass.data[DOMAIN].keys() if isinstance(eid, str)]
+                entry_id = ids[0] if ids else None
             if entry_id:
                 await hass.services.async_call(
                     "homeassistant",
@@ -43,62 +62,36 @@ async def async_setup(hass: HomeAssistant, config: dict):
 
     return True
 
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     auth_type = entry.data.get(CONF_AUTH_TYPE, AUTH_TYPE_BASIC)
     _LOGGER.debug("Init setup_entry auth_type=%s", auth_type)
 
     refresh_token = entry.data.get(CONF_REFRESH_TOKEN)
     if refresh_token:
-        # Авторизация строго по refresh_token
         api = AtmeexClient(refresh_token=refresh_token)
     elif auth_type == AUTH_TYPE_SMS:
         api = AtmeexClient(entry.data[CONF_PHONE], entry.data.get(CONF_CODE, ""))
         api.restore_tokens(entry.data.get(CONF_ACCESS_TOKEN), entry.data.get(CONF_REFRESH_TOKEN))
     else:
-        api = AtmeexClient(entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
+        api = AtmeexClient(entry.data[CONF_EMAIL], entry.data.get(CONF_PASSWORD))
         api.restore_tokens(entry.data.get(CONF_ACCESS_TOKEN), entry.data.get(CONF_REFRESH_TOKEN))
 
     coordinator = AtmeexDataCoordinator(hass, api, entry)
     hass.data[DOMAIN][entry.entry_id] = coordinator
-    await coordinator.async_refresh()
+    await coordinator.async_config_entry_first_refresh()
 
-    # # Очистка устаревших сущностей из реестра (оставляем только climate)
-    # try:
-    #     ent_reg = er.async_get(hass)
-    #     ent_entries = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
-    #     removed_device_ids = set()
-    #     for ent in ent_entries:
-    #         # Сохраняем только наши новые climate-сущности (по unique_id префиксу)
-    #         if ent.domain != "climate" or not (ent.unique_id or "").startswith(f"{DOMAIN}_climate_"):
-    #             _LOGGER.debug("Removing stale entity from registry: %s (domain=%s)", ent.entity_id, ent.domain)
-    #             if ent.device_id:
-    #                 removed_device_ids.add(ent.device_id)
-    #             ent_reg.async_remove(ent.entity_id)
-
-    #     # Удаляем пустые устройства без сущностей
-    #     try:
-    #         dev_reg = dr.async_get(hass)
-    #         for device_id in list(removed_device_ids):
-    #             # Проверим, остались ли у устройства сущности
-    #             still_has_entities = any(e.device_id == device_id for e in er.async_entries_for_device(ent_reg, device_id))
-    #             if not still_has_entities:
-    #                 _LOGGER.debug("Removing orphan device from registry: %s", device_id)
-    #                 dev_reg.async_remove_device(device_id)
-    #     except Exception as dev_exc:
-    #         _LOGGER.debug("Device registry cleanup skipped: %s", dev_exc)
-    # except Exception as exc:
-    #     _LOGGER.debug("Failed to cleanup registries: %s", exc)
-
-    # Forward entry to platforms (modern API)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Выгрузить конфиг-энтри (нужно для корректного reload)."""
+    """Unload config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return unload_ok
+
 
 class AtmeexDataCoordinator(DataUpdateCoordinator):
 
@@ -114,11 +107,49 @@ class AtmeexDataCoordinator(DataUpdateCoordinator):
         self.api = api
         self.devices = []
         self.entry: ConfigEntry = entry
-        # Храним последнее ненулевое значение заслонки (u_damp_pos in {1,2}) по устройствам
-        self.last_nonzero_damp: dict[str, int] = dict(entry.options.get("last_nonzero_damp", {}))
+        # Запоминаем последнюю активную позицию заслонки (0, 1 или 2) при включённом питании
+        self.last_active_damp: dict[str, int] = dict(entry.options.get("last_active_damp", {}))
+        self._pending_refresh_task: asyncio.Task | None = None
+
+    def get_last_active_damp(self, device_id: str) -> int:
+        val = self.last_active_damp.get(str(device_id), 0)
+        return val if val in (0, 1, 2) else 0
+
+    def schedule_refresh_after_command(self, delay: float = 7.0) -> None:
+        """Immediately push optimistic state to HA entities and confirm from cloud after delay."""
+        # Update remembered active damper immediately so rapid toggling works consistently
+        for device in self.devices:
+            settings = getattr(device.model, "settings", None)
+            if settings is not None and getattr(settings, "u_pwr_on", False):
+                damp = getattr(settings, "u_damp_pos", None)
+                if damp in (0, 1, 2):
+                    self.last_active_damp[str(getattr(device.model, "id", "unknown"))] = damp
+        self.async_update_listeners()
+        if self._pending_refresh_task and not self._pending_refresh_task.done():
+            self._pending_refresh_task.cancel()
+
+        async def _delayed():
+            try:
+                await asyncio.sleep(delay)
+                await self.async_request_refresh()
+            except asyncio.CancelledError:
+                pass
+
+        self._pending_refresh_task = self.hass.async_create_task(_delayed())
 
     async def _async_update_data(self):
-        self.devices = await self.api.get_devices()
+        try:
+            self.devices = await self.api.get_devices()
+        except ValueError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except httpx.HTTPStatusError as err:
+            if err.response is not None and err.response.status_code in (401, 403):
+                raise ConfigEntryAuthFailed(
+                    f"Authentication failed ({err.response.status_code})"
+                ) from err
+            raise UpdateFailed(f"HTTP error: {err}") from err
+        except httpx.HTTPError as err:
+            raise UpdateFailed(f"Communication error: {err}") from err
 
         current_access = self.entry.data.get(CONF_ACCESS_TOKEN)
         current_refresh = self.entry.data.get(CONF_REFRESH_TOKEN)
@@ -131,18 +162,18 @@ class AtmeexDataCoordinator(DataUpdateCoordinator):
             data[CONF_REFRESH_TOKEN] = new_refresh
             self.hass.config_entries.async_update_entry(self.entry, data=data)
 
-        # Обновим сохранённые последние ненулевые значения заслонки
         changed = False
         for device in self.devices:
-            try:
-                damp = (lambda v: 2 if v is None else int(v))(getattr(device.model.settings, "u_damp_pos", None))
-                if damp != 2:
-                    key = str(getattr(device.model, "id", "unknown"))
-                    if self.last_nonzero_damp.get(key) != damp:
-                        self.last_nonzero_damp[key] = damp
-                        changed = True
-            except Exception:
+            settings = getattr(device.model, "settings", None)
+            if settings is None:
                 continue
+            if getattr(settings, "u_pwr_on", False):
+                damp = getattr(settings, "u_damp_pos", None)
+                if damp in (0, 1, 2):
+                    key = str(getattr(device.model, "id", "unknown"))
+                    if self.last_active_damp.get(key) != damp:
+                        self.last_active_damp[key] = damp
+                        changed = True
         if changed:
-            new_options = {**self.entry.options, "last_nonzero_damp": self.last_nonzero_damp}
+            new_options = {**self.entry.options, "last_active_damp": self.last_active_damp}
             self.hass.config_entries.async_update_entry(self.entry, options=new_options)

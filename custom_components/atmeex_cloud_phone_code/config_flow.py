@@ -71,6 +71,54 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
         self._auth_type = AUTH_TYPE_BASIC
         self._email = None
         self._phone = None
+        self._reauth_entry = None
+        self._reconfigure_entry = None
+
+    def _target_entry(self):
+        return self._reauth_entry or self._reconfigure_entry
+
+    def _finish_entry(self, title: str, data: dict):
+        if self._reauth_entry is not None:
+            return self.async_update_reload_and_abort(
+                self._reauth_entry,
+                data_updates=data,
+                reason="reauth_successful",
+            )
+        if self._reconfigure_entry is not None:
+            return self.async_update_reload_and_abort(
+                self._reconfigure_entry,
+                data_updates=data,
+                reason="reconfigure_successful",
+            )
+        return self.async_create_entry(title=title, data=data)
+
+    async def async_step_reauth(self, entry_data):
+        """Start re-authentication flow for an existing entry."""
+        self._reauth_entry = self._get_reauth_entry()
+        self._auth_type = entry_data.get(CONF_AUTH_TYPE, AUTH_TYPE_SMS)
+        self._phone = entry_data.get(CONF_PHONE)
+        self._email = entry_data.get(CONF_EMAIL)
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        """Confirm re-authentication method before sending an SMS."""
+        if user_input is None:
+            return self.async_show_form(
+                step_id="reauth_confirm", data_schema=_user_schema(self._auth_type)
+            )
+        self._auth_type = user_input.get(CONF_AUTH_TYPE, self._auth_type)
+        if self._auth_type == AUTH_TYPE_SMS:
+            return await self.async_step_sms()
+        return await self.async_step_basic()
+
+    async def async_step_reconfigure(self, user_input=None):
+        """Allow manual re-login/reconfiguration from the integration menu."""
+        self._reconfigure_entry = self._get_reconfigure_entry()
+        data = self._reconfigure_entry.data
+        self._auth_type = data.get(CONF_AUTH_TYPE, AUTH_TYPE_SMS)
+        self._phone = data.get(CONF_PHONE)
+        self._email = data.get(CONF_EMAIL)
+        return await self.async_step_user(user_input)
 
     async def async_step_user(self, user_input=None):
         _LOGGER.debug("CF user step start, user_input=%s", {k: ('***' if k in [CONF_PASSWORD, CONF_CODE] else v) for k, v in (user_input or {}).items()})
@@ -99,10 +147,11 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
 
         try:
             email = (user_input.get(CONF_EMAIL) or "").strip().lower()
-            unique_id = f"user:{email}"
-            # Устанавливаем уникальный ID записи и предотвращаем дублирование
-            await self.async_set_unique_id(unique_id)
-            self._abort_if_unique_id_configured()
+            if self._target_entry() is None:
+                unique_id = f"user:{email}"
+                # Устанавливаем уникальный ID записи и предотвращаем дублирование
+                await self.async_set_unique_id(unique_id)
+                self._abort_if_unique_id_configured()
             _LOGGER.debug("CF basic auth: email=%s", user_input.get(CONF_EMAIL))
             atmeex = AtmeexClient(user_input.get(CONF_EMAIL), user_input.get(CONF_PASSWORD))
             devices = await atmeex.get_devices()
@@ -117,8 +166,8 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ACCESS_TOKEN: atmeex.auth._access_token,
                     CONF_REFRESH_TOKEN: atmeex.auth._refresh_token,
                 }
-                _LOGGER.debug("CF basic success create_entry title=%s", data.get(CONF_EMAIL))
-                return self.async_create_entry(
+                _LOGGER.debug("CF basic success entry title=%s", data.get(CONF_EMAIL))
+                return self._finish_entry(
                     title=data.get(CONF_EMAIL),
                     data={**data, CONF_PASSWORD: user_input.get(CONF_PASSWORD)},
                 )
@@ -143,9 +192,10 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             phone = _normalize_phone(raw_phone)
             _LOGGER.debug("CF sms normalized phone=%s", phone)
-            # Устанавливаем уникальный ID записи сразу, как только знаем телефон
-            await self.async_set_unique_id(f"phone:{phone}")
-            self._abort_if_unique_id_configured()
+            if self._target_entry() is None:
+                # Устанавливаем уникальный ID записи сразу, как только знаем телефон
+                await self.async_set_unique_id(f"phone:{phone}")
+                self._abort_if_unique_id_configured()
         except Exception as norm_exc:
             _LOGGER.debug("CF sms invalid phone input=%s, err=%s", raw_phone, norm_exc)
             errors["base"] = "invalid_phone"
@@ -207,8 +257,8 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ACCESS_TOKEN: client.auth._access_token,
                     CONF_REFRESH_TOKEN: client.auth._refresh_token,
                 }
-                _LOGGER.debug("CF sms_code success create_entry title=%s", phone)
-                return self.async_create_entry(
+                _LOGGER.debug("CF sms_code success entry title=%s", phone)
+                return self._finish_entry(
                     title=phone,
                     data={**data, CONF_CODE: code},
                 )

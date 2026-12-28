@@ -23,19 +23,19 @@ class Model:
 
 @dataclass
 class DeviceSettingsModel(Model):
-    id: int
-    device_id: int
-    u_pwr_on: bool
-    u_fan_speed: int
-    u_damp_pos: int
-    u_hum_stg: int
-    u_temp_room: int
-    u_auto: bool
-    u_night: bool
-    u_cool_mode: bool
-    u_night_start: str
-    u_night_stop: str
-    u_time_zone: Optional[str]
+    id: Optional[int] = None
+    device_id: Optional[int] = None
+    u_pwr_on: Optional[bool] = False
+    u_fan_speed: Optional[int] = 0
+    u_damp_pos: Optional[int] = 2
+    u_hum_stg: Optional[int] = 0
+    u_temp_room: Optional[int] = -1000
+    u_auto: Optional[bool] = False
+    u_night: Optional[bool] = False
+    u_cool_mode: Optional[bool] = False
+    u_night_start: Optional[str] = None
+    u_night_stop: Optional[str] = None
+    u_time_zone: Optional[str] = None
 
     @staticmethod
     def fromdict(data):
@@ -43,16 +43,11 @@ class DeviceSettingsModel(Model):
 
 @dataclass
 class DeviceSettingsSetModel(Model):
-    u_pwr_on: Optional[bool]
-    u_fan_speed: Optional[int]
-    u_damp_pos: Optional[int]
-    u_temp_room: Optional[int]
-
-    def __init__(self, u_pwr_on=None, u_fan_speed=None, u_damp_pos=None, u_temp_room=None):
-        self.u_damp_pos = u_damp_pos
-        self.u_fan_speed = u_fan_speed
-        self.u_pwr_on = u_pwr_on
-        self.u_temp_room = u_temp_room
+    u_pwr_on: Optional[bool] = None
+    u_fan_speed: Optional[int] = None
+    u_damp_pos: Optional[int] = None
+    u_temp_room: Optional[int] = None
+    u_hum_stg: Optional[int] = None
 
     def dict(self):
         d = asdict(self, dict_factory=lambda x:
@@ -64,20 +59,20 @@ class DeviceSettingsSetModel(Model):
 
 @dataclass
 class DeviceConditionModel(Model):
-    time: str
-    pwr_on: int
-    no_water: int
-    co2_ppm: int
-    temp_in: int
-    temp_room: int
-    fan_speed: int
-    damp_pos: int
-    hum_room: int
-    hum_stg: int
-    firmware_version: str
-    server_time: str
-    device_id: int
-    created_at: str
+    time: Optional[str] = None
+    pwr_on: Optional[bool | int] = None
+    no_water: Optional[bool | int] = None
+    co2_ppm: Optional[int] = None
+    temp_in: Optional[int] = None
+    temp_room: Optional[int] = None
+    fan_speed: Optional[int] = None
+    damp_pos: Optional[int] = None
+    hum_room: Optional[int] = None
+    hum_stg: Optional[int] = None
+    firmware_version: Optional[str] = None
+    server_time: Optional[str] = None
+    device_id: Optional[int] = None
+    created_at: Optional[str] = None
 
     @staticmethod
     def fromdict(data):
@@ -86,18 +81,18 @@ class DeviceConditionModel(Model):
 @dataclass
 class DeviceModel(Model):
     id: int
-    mac: str
-    type: int
-    name: str
-    room_id: int
-    owner_id: int
-    created_at: str
-    socket_id: str
-    fw_ver: str
-    model: str
-    online: Optional[bool]
-    settings: DeviceSettingsModel
-    condition: Optional[DeviceConditionModel]
+    mac: Optional[str] = None
+    type: Optional[int] = None
+    name: Optional[str] = None
+    room_id: Optional[int] = None
+    owner_id: Optional[int] = None
+    created_at: Optional[str] = None
+    socket_id: Optional[str] = None
+    fw_ver: Optional[str] = None
+    model: Optional[str] = None
+    online: Optional[bool] = None
+    settings: Optional[DeviceSettingsModel] = None
+    condition: Optional[DeviceConditionModel] = None
 
     @staticmethod
     def fromdict(data):

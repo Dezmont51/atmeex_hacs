@@ -10,6 +10,9 @@ PLATFORMS = [
     "climate",
     "fan",
     "number",
-    "button",
+    "select",
     "switch",
+    "sensor",
+    "binary_sensor",
+    "button",
 ]

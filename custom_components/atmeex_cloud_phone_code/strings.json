@@ -28,6 +28,13 @@
                     "phone": "Phone number",
                     "code": "Code"
                 }
+            },
+            "reauth_confirm": {
+                "title": "Re-authenticate Atmeex",
+                "description": "Session expired. Select authentication method to sign in again.",
+                "data": {
+                    "auth_type": "Authentication method"
+                }
             }
         },
         "error": {
@@ -35,6 +42,10 @@
             "no_devices": "No devices found in account",
             "invalid_phone": "Invalid phone format",
             "sms_send_failed": "Failed to send SMS code"
+        },
+        "abort": {
+            "reauth_successful": "Re-authentication was successful",
+            "reconfigure_successful": "Re-configuration was successful"
         }
     }
 }

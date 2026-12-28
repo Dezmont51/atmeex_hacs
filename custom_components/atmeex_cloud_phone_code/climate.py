@@ -3,132 +3,134 @@ import logging
 from homeassistant.components.climate import ClimateEntity, HVACMode, ClimateEntityFeature
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PRECISION_WHOLE, UnitOfTemperature, ATTR_TEMPERATURE
+from homeassistant.const import PRECISION_HALVES, UnitOfTemperature, ATTR_TEMPERATURE
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .vendor.atmeexpy.atmeexpy.device import Device
-
-from . import AtmeexDataCoordinator
-
+from . import AtmeexDataCoordinator, device_info_for
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
     coordinator: AtmeexDataCoordinator = hass.data[DOMAIN][config_entry.entry_id]
+    async_add_entities(
+        [AtmeexClimateEntity(device, coordinator) for device in coordinator.devices]
+    )
 
-    async_add_entities([AtmeexClimateEntity(device, coordinator) for device in coordinator.devices])
 
 class AtmeexClimateEntity(CoordinatorEntity, ClimateEntity):
-
     _attr_hvac_modes = [HVACMode.HEAT, HVACMode.FAN_ONLY, HVACMode.OFF]
-    _attr_min_temp = 10
-    _attr_max_temp = 30
+    _attr_min_temp = 10.0
+    _attr_max_temp = 30.0
     _attr_fan_modes = ["1", "2", "3", "4", "5", "6", "7"]
-    _attr_precision = PRECISION_WHOLE
+    _attr_precision = PRECISION_HALVES
     _attr_target_temperature_step = 0.5
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.FAN_MODE
-    _attr_icon = 'mdi:air-purifier'
-    _attr_fan_mode: int
-
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_supported_features = (
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.FAN_MODE
+        | ClimateEntityFeature.TURN_ON
+        | ClimateEntityFeature.TURN_OFF
+    )
+    _attr_icon = "mdi:air-purifier"
 
     def __init__(self, device: Device, coordinator: AtmeexDataCoordinator):
         CoordinatorEntity.__init__(self, coordinator=coordinator)
-
         self.coordinator = coordinator
         self.device = device
-
-        # Стабильный уникальный идентификатор для корректной привязки в реестре сущностей
         self._attr_unique_id = f"{DOMAIN}_climate_{self.device.model.id}"
-
-        # Привяжем климат к тому же устройству, что и остальные сущности
-        device_mac = getattr(self.device.model, "mac", None)
-        device_id = str(getattr(self.device.model, "id", "unknown"))
-        identifier_value = device_mac or f"id-{device_id}"
-        manufacturer = "Atmeex"
-        model_name = getattr(self.device.model, "model", None)
-        sw_ver = getattr(self.device.model, "fw_ver", None)
+        self._attr_device_info = device_info_for(device)
         device_name = getattr(self.device.model, "name", None)
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, identifier_value)},
-            "manufacturer": manufacturer,
-            "model": model_name,
-            "name": device_name,
-            "sw_version": sw_ver,
-        }
         if device_name:
             self._attr_name = device_name
-
-        self._last_mode = None
+        self._last_damp = None
         self._update_state()
 
+    def _active_damp(self) -> int:
+        settings = self.device.model.settings
+        if settings and getattr(settings, "u_pwr_on", False):
+            d = getattr(settings, "u_damp_pos", None)
+            if d in (0, 1, 2):
+                return d
+        return self.coordinator.get_last_active_damp(str(self.device.model.id))
+
     async def async_set_hvac_mode(self, hvac_mode: HVACMode):
-        """Set hvac mode."""
-        _LOGGER.info("Need to set mode to %s, current mode is %s", hvac_mode, self.hvac_mode)
-        if self.hvac_mode == hvac_mode:
-            # Do nothing if mode is same
-            _LOGGER.debug(f"{self.name} is asked for mode {hvac_mode}, but it is already in {self.hvac_mode}. Do "
-                          f"nothing.")
-            pass
-        elif hvac_mode == HVACMode.OFF:
-            self._last_mode = self.hvac_mode
-            await self.device.set_power(False)
+        if hvac_mode == HVACMode.OFF:
+            await self.device.set_power_and_damp(False, 2)
         elif hvac_mode == HVACMode.HEAT:
-            saved_target_temp = self.target_temperature
-
-            if self.hvac_mode == HVACMode.OFF:
-                await self.device.set_power(True)
-
-            await self.device.set_heat_temp(saved_target_temp)
+            damp = self._active_damp()
+            target_c = self._attr_native_target_temperature
+            deci = int(round((target_c if target_c and target_c >= 10 else 20.0) * 10))
+            deci = max(100, min(300, (deci // 5) * 5))
+            await self.device.set_params(u_pwr_on=True, u_damp_pos=damp, u_temp_room=deci)
         elif hvac_mode == HVACMode.FAN_ONLY:
-            if self.hvac_mode == HVACMode.OFF:
-                await self.device.set_power(True)
-
-            await self.device.set_heat_temp(-1000)
+            # Atmeex API currently rejects u_temp_room=-1000 with HTTP 422, so we turn on
+            # preserving current damper without sending an invalid u_temp_room.
+            damp = self._active_damp()
+            await self.device.set_power_and_damp(True, damp)
         else:
             _LOGGER.error("Unrecognized hvac mode: %s", hvac_mode)
             return
 
-        await self.coordinator.async_request_refresh()
+        self.coordinator.schedule_refresh_after_command()
 
     async def async_set_fan_mode(self, fan_mode: str):
-        await self.device.set_fan_speed(int(fan_mode)-1)
+        speed_0_6 = max(0, min(6, int(fan_mode) - 1))
+        await self.device.set_fan_speed(speed_0_6)
+        self.coordinator.schedule_refresh_after_command()
 
     async def async_set_temperature(self, **kwargs):
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is None:
             return
-        await self.device.set_heat_temp(temperature)
+        deci = int(round(float(temperature) * 10))
+        deci = max(100, min(300, (deci // 5) * 5))
+        await self.device.set_heat_temp(deci)
+        self.coordinator.schedule_refresh_after_command()
 
     async def async_turn_on(self):
-        if self.hvac_mode != HVACMode.OFF:
-            # do nothing if we already working
-            pass
-        elif self._last_mode is None:
-            await self.async_set_hvac_mode(HVACMode.FAN_ONLY)
-        else:
-            await self.async_set_hvac_mode(self._last_mode)
+        await self.device.set_power_and_damp(True, self._active_damp())
+        self.coordinator.schedule_refresh_after_command()
 
     async def async_turn_off(self):
-        _LOGGER.debug(f"Turning off from {self.hvac_mode}")
-        await self.async_set_hvac_mode(HVACMode.OFF)
+        await self.device.set_power_and_damp(False, 2)
+        self.coordinator.schedule_refresh_after_command()
 
     def _handle_coordinator_update(self) -> None:
         device_id = self.device.model.id
         same_devices = [d for d in self.coordinator.devices if d.model.id == device_id]
-
-        if len(same_devices) == 0:
+        if not same_devices:
             self._attr_available = False
         else:
             self.device = same_devices[0]
+            self._attr_available = True
             self._update_state()
-
         self.async_write_ha_state()
 
     def _update_state(self):
-        self._attr_fan_mode = str(self.device.model.settings.u_fan_speed+1)
-        self._attr_target_temperature = self.device.model.settings.u_temp_room
-        self._attr_hvac_mode = HVACMode.OFF if not self.device.model.settings.u_pwr_on else \
-            HVACMode.HEAT if self.device.model.settings.u_temp_room > 0 else HVACMode.FAN_ONLY
+        settings = self.device.model.settings
+        cond = getattr(self.device.model, "condition", None)
 
+        if settings is not None:
+            self._attr_fan_mode = str(int(getattr(settings, "u_fan_speed", 0) or 0) + 1)
+            raw_temp = getattr(settings, "u_temp_room", None)
+            self._attr_native_target_temperature = (
+                raw_temp / 10.0 if (raw_temp is not None and raw_temp > 0) else None
+            )
+            pwr = bool(getattr(settings, "u_pwr_on", False))
+            self._attr_hvac_mode = (
+                HVACMode.OFF
+                if not pwr
+                else (HVACMode.HEAT if (raw_temp is not None and raw_temp > 0) else HVACMode.FAN_ONLY)
+            )
+        else:
+            self._attr_hvac_mode = None
+
+        if cond is not None:
+            temp_room = getattr(cond, "temp_room", None)
+            self._attr_native_current_temperature = (
+                temp_room / 10.0 if temp_room is not None else None
+            )
+            self._attr_current_humidity = getattr(cond, "hum_room", None)

@@ -7,7 +7,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.const import UnitOfTemperature
 
 from .vendor.atmeexpy.atmeexpy.device import Device
-from . import AtmeexDataCoordinator
+from . import AtmeexDataCoordinator, device_info_for
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -19,6 +19,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     for device in coordinator.devices:
         entities.append(AtmeexTargetTempNumber(device, coordinator))
         entities.append(AtmeexFanSpeedNumber(device, coordinator))
+        entities.append(AtmeexHumidifierNumber(device, coordinator))
     async_add_entities(entities)
 
 
@@ -37,59 +38,39 @@ class AtmeexTargetTempNumber(CoordinatorEntity, NumberEntity):
 
         device_mac = getattr(self.device.model, "mac", None)
         device_id = str(getattr(self.device.model, "id", "unknown"))
-        unique_base = (device_mac or device_id)
+        unique_base = device_mac or device_id
         self._attr_unique_id = f"{unique_base}_target_temp"
         self._attr_name = "Температура"
-
-        manufacturer = "Atmeex"
-        model_name = getattr(self.device.model, "model", None)
-        sw_ver = getattr(self.device.model, "fw_ver", None)
-        device_name = getattr(self.device.model, "name", None)
-        identifier_value = device_mac or f"id-{device_id}"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, identifier_value)},
-            "manufacturer": manufacturer,
-            "model": model_name,
-            "name": device_name,
-            "sw_version": sw_ver,
-        }
-
+        self._attr_device_info = device_info_for(device)
         self._update_state()
-
-    @property
-    def unit_of_measurement(self) -> str | None:
-        # Добавляем явный атрибут unit_of_measurement для совместимости
-        return UnitOfTemperature.CELSIUS
 
     @property
     def native_value(self) -> float | None:
         return self._attr_native_value
 
     async def async_set_native_value(self, value: float) -> None:
-        # конвертируем в формат устройства (десятые, шаг 0.5)
         deci = int(round(value * 10))
-        deci = (deci // 5) * 5
-        if deci < 100:
-            deci = 100
-        if deci > 300:
-            deci = 300
+        deci = max(100, min(300, (deci // 5) * 5))
         await self.device.set_heat_temp(deci)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.schedule_refresh_after_command()
 
     def _handle_coordinator_update(self) -> None:
         device_id = self.device.model.id
         same_devices = [d for d in self.coordinator.devices if d.model.id == device_id]
         if same_devices:
             self.device = same_devices[0]
+            self._attr_available = True
             self._update_state()
         else:
             self._attr_available = False
         self.async_write_ha_state()
 
     def _update_state(self):
-        temp_deci = getattr(self.device.model.settings, "u_temp_room", -1000)
-        self._attr_native_value = None if temp_deci <= 0 else temp_deci / 10.0
-
+        settings = self.device.model.settings
+        temp_deci = getattr(settings, "u_temp_room", None) if settings is not None else None
+        self._attr_native_value = (
+            temp_deci / 10.0 if (temp_deci is not None and temp_deci > 0) else None
+        )
 
 
 class AtmeexFanSpeedNumber(CoordinatorEntity, NumberEntity):
@@ -106,23 +87,10 @@ class AtmeexFanSpeedNumber(CoordinatorEntity, NumberEntity):
 
         device_mac = getattr(self.device.model, "mac", None)
         device_id = str(getattr(self.device.model, "id", "unknown"))
-        unique_base = (device_mac or device_id)
+        unique_base = device_mac or device_id
         self._attr_unique_id = f"{unique_base}_fan_speed"
-        self._attr_name = "Скорость"
-
-        manufacturer = "Atmeex"
-        model_name = getattr(self.device.model, "model", None)
-        sw_ver = getattr(self.device.model, "fw_ver", None)
-        device_name = getattr(self.device.model, "name", None)
-        identifier_value = device_mac or f"id-{device_id}"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, identifier_value)},
-            "manufacturer": manufacturer,
-            "model": model_name,
-            "name": device_name,
-            "sw_version": sw_ver,
-        }
-
+        self._attr_name = "Скорость вентилятора"
+        self._attr_device_info = device_info_for(device)
         self._update_state()
 
     @property
@@ -130,25 +98,68 @@ class AtmeexFanSpeedNumber(CoordinatorEntity, NumberEntity):
         return self._attr_native_value
 
     async def async_set_native_value(self, value: float) -> None:
-        speed_1_7 = int(round(value))
-        if speed_1_7 < 1:
-            speed_1_7 = 1
-        if speed_1_7 > 7:
-            speed_1_7 = 7
+        speed_1_7 = max(1, min(7, int(round(value))))
         await self.device.set_fan_speed(speed_1_7 - 1)
-        await self.coordinator.async_request_refresh()
+        self.coordinator.schedule_refresh_after_command()
 
     def _handle_coordinator_update(self) -> None:
         device_id = self.device.model.id
         same_devices = [d for d in self.coordinator.devices if d.model.id == device_id]
         if same_devices:
             self.device = same_devices[0]
+            self._attr_available = True
             self._update_state()
         else:
             self._attr_available = False
         self.async_write_ha_state()
 
     def _update_state(self):
-        # внутреннее 0..6 -> 1..7
-        self._attr_native_value = int(getattr(self.device.model.settings, "u_fan_speed", 0)) + 1
+        settings = self.device.model.settings
+        raw = getattr(settings, "u_fan_speed", 0) if settings is not None else 0
+        self._attr_native_value = int(raw or 0) + 1
 
+
+class AtmeexHumidifierNumber(CoordinatorEntity, NumberEntity):
+    _attr_mode = "slider"
+    _attr_native_min_value = 0
+    _attr_native_max_value = 3
+    _attr_native_step = 1
+    _attr_icon = "mdi:water-outline"
+
+    def __init__(self, device: Device, coordinator: AtmeexDataCoordinator):
+        CoordinatorEntity.__init__(self, coordinator=coordinator)
+        self.device = device
+        self.coordinator = coordinator
+
+        device_mac = getattr(self.device.model, "mac", None)
+        device_id = str(getattr(self.device.model, "id", "unknown"))
+        unique_base = device_mac or device_id
+        self._attr_unique_id = f"{unique_base}_humidifier"
+        self._attr_name = "Мощность увлажнителя"
+        self._attr_device_info = device_info_for(device)
+        self._update_state()
+
+    @property
+    def native_value(self) -> float | None:
+        return self._attr_native_value
+
+    async def async_set_native_value(self, value: float) -> None:
+        level = max(0, min(3, int(round(value))))
+        await self.device.set_humidifier(level)
+        self.coordinator.schedule_refresh_after_command()
+
+    def _handle_coordinator_update(self) -> None:
+        device_id = self.device.model.id
+        same_devices = [d for d in self.coordinator.devices if d.model.id == device_id]
+        if same_devices:
+            self.device = same_devices[0]
+            self._attr_available = True
+            self._update_state()
+        else:
+            self._attr_available = False
+        self.async_write_ha_state()
+
+    def _update_state(self):
+        settings = self.device.model.settings
+        raw = getattr(settings, "u_hum_stg", 0) if settings is not None else 0
+        self._attr_native_value = int(raw or 0)
